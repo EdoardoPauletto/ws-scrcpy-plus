@@ -474,6 +474,20 @@ pathname of the server, CORS enabled):
 | `GET /api/goog/devices/<device>/apps` | `[{name, packageName, system}]`: the launchable apps (cached 5 minutes, `?refresh` to reload) |
 | `GET /<device>/<package>` | The app page opening that [shareable link](#shareable-stream-links) |
 
+## MCP server (AI agents)
+
+With `WS_SCRCPY_MCP=1` the server exposes a [Model Context Protocol][mcp]
+endpoint (`POST /mcp`, Streamable HTTP) that lets AI agents such as Claude see
+and drive the Android devices: screenshots, UI elements, taps, text, apps,
+logcat, shell. Disabled by default, optional bearer token
+(`WS_SCRCPY_MCP_TOKEN`).
+
+```shell
+claude mcp add --transport http ws-scrcpy http://localhost:8000/mcp
+```
+
+Tools, configuration, limits and security notes: [docs/mcp.md](/docs/mcp.md).
+
 ## Custom Build
 
 You can customize project before build by overriding the
@@ -486,6 +500,8 @@ You can customize project before build by overriding the
 * `INCLUDE_DEV_TOOLS` - [dev tools](#debug-webpageswebview) for web pages and
 web views on android devices
 * `INCLUDE_FILE_LISTING` - minimalistic [file management](#file-listing)
+* `INCLUDE_MCP` - [MCP server](#mcp-server-ai-agents) for AI agents (still has
+to be enabled at run time)
 * `USE_BROADWAY` - include [Broadway Player](#broadway-player)
 * `USE_H264_CONVERTER` - include [Mse Player](#mse-player)
 * `USE_TINY_H264` - include [TinyH264 Player](#tinyh264-player)
@@ -537,6 +553,8 @@ disconnected.
 * Anybody who can reach the server can open the [shareable links](#shareable-stream-links)
 and the [HTTP API](#http-api): list the apps, start the device server, start
 apps on virtual displays and control them.
+* The [MCP endpoint](#mcp-server-ai-agents), when enabled, lets anybody who can
+reach it (and knows the token, if one is set) control the devices.
 
 ## Related projects
 * [NetrisTV/ws-scrcpy][upstream] (the original project)
@@ -598,6 +616,7 @@ The software is provided "as is", without warranty of any kind (see
 [repo]: https://github.com/EdoardoPauletto/ws-scrcpy-plus
 
 [scrcpy]: https://github.com/Genymobile/scrcpy
+[mcp]: https://modelcontextprotocol.io
 [xevokk/h264-converter]: https://github.com/xevokk/h264-converter
 [h264-live-player]: https://github.com/131/h264-live-player
 [broadway]: https://github.com/mbebenita/Broadway

@@ -1,7 +1,7 @@
 import * as process from 'process';
 import * as fs from 'fs';
 import * as path from 'path';
-import { Configuration, HostItem, ServerItem } from '../types/Configuration';
+import { Configuration, HostItem, McpConfiguration, ServerItem } from '../types/Configuration';
 import { EnvName } from './EnvName';
 import YAML from 'yaml';
 
@@ -39,6 +39,7 @@ export class Config {
             announceApplTracker,
             server,
             remoteHostList: [],
+            mcp: {},
         };
         const merged = Object.assign({}, defaultConfig, userConfig);
         merged.server = merged.server.map((item) => this.parseServerItem(item));
@@ -148,6 +149,17 @@ export class Config {
 
     public get announceLocalApplTracker(): boolean {
         return this.fullConfig.runApplTracker;
+    }
+
+    // The environment variables win over the configuration file
+    public get mcp(): Required<McpConfiguration> {
+        const { enabled, token, shell } = this.fullConfig.mcp || {};
+        const envEnabled = process.env[EnvName.WS_SCRCPY_MCP];
+        return {
+            enabled: envEnabled !== undefined ? /^(1|true|yes|on)$/i.test(envEnabled.trim()) : enabled === true,
+            token: process.env[EnvName.WS_SCRCPY_MCP_TOKEN] || token || '',
+            shell: shell !== false,
+        };
     }
 
     public get servers(): ServerItem[] {

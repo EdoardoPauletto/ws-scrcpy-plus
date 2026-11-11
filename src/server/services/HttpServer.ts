@@ -76,6 +76,16 @@ export class HttpServer extends TypedEmitter<HttpServerEvents> implements Servic
 
     public async start(): Promise<void> {
         this.mainApp = express();
+        /// #if INCLUDE_MCP
+        if (Config.getInstance().mcp.enabled) {
+            const { McpServer } = await import('../mcp/McpServer');
+            /// #if INCLUDE_GOOG
+            const { getGoogTools, GOOG_INSTRUCTIONS } = await import('../mcp/GoogTools');
+            McpServer.registerTools(getGoogTools(), GOOG_INSTRUCTIONS);
+            /// #endif
+            McpServer.register(this.mainApp, PATHNAME);
+        }
+        /// #endif
         if (HttpServer.SERVE_STATIC && HttpServer.PUBLIC_DIR) {
             this.mainApp.use(PATHNAME, express.static(HttpServer.PUBLIC_DIR));
 

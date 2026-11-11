@@ -2,6 +2,7 @@ import express, { Express, Request, Response } from 'express';
 import * as fs from 'fs';
 import path from 'path';
 import { ControlCenter } from './services/ControlCenter';
+import { Device } from './Device';
 import { SERVER_JAR_PATH } from './ScrcpyServer';
 import { SERVER_PACKAGE, SERVER_VERSION } from '../../common/Constants';
 import { DeviceState } from '../../common/DeviceState';
@@ -52,7 +53,7 @@ export class AppLinks {
         });
     }
 
-    private static findDescriptor(device: string): GoogDeviceDescriptor | undefined {
+    public static findDescriptor(device: string): GoogDeviceDescriptor | undefined {
         const descriptors = ControlCenter.getInstance()
             .getDevices()
             .filter((descriptor) => descriptor.state === DeviceState.DEVICE);
@@ -96,27 +97,29 @@ export class AppLinks {
             res.status(404).json({ error: `Device "${req.params.device}" is not connected` });
             return;
         }
-        const cached = AppLinks.appsCache.get(descriptor.udid);
-        if (cached && Date.now() - cached.time < APPS_CACHE_TTL && req.query.refresh === undefined) {
-            res.json(cached.apps);
-            return;
-        }
         try {
-            // Make sure that the server jar (current version) is on the device
-            await device.startServer();
-            const output = await device.runShellCommandAdbKit(LIST_APPS_COMMAND);
-            const apps = AppLinks.parseAppList(output);
-            if (!apps.length) {
-                console.error(TAG, `No apps in the output of "${LIST_APPS_COMMAND}":\n${output}`);
-                res.status(500).json({ error: 'The device did not return any app' });
-                return;
-            }
-            AppLinks.appsCache.set(descriptor.udid, { time: Date.now(), apps });
-            res.json(apps);
+            res.json(await AppLinks.listApps(device, req.query.refresh !== undefined));
         } catch (error: any) {
             res.status(500).json({ error: error.message });
         }
     };
+
+    public static async listApps(device: Device, refresh = false): Promise<DeviceApp[]> {
+        const cached = AppLinks.appsCache.get(device.udid);
+        if (cached && Date.now() - cached.time < APPS_CACHE_TTL && !refresh) {
+            return cached.apps;
+        }
+        // Make sure that the server jar (current version) is on the device
+        await device.startServer();
+        const output = await device.runShellCommandAdbKit(LIST_APPS_COMMAND);
+        const apps = AppLinks.parseAppList(output);
+        if (!apps.length) {
+            console.error(TAG, `No apps in the output of "${LIST_APPS_COMMAND}":\n${output}`);
+            throw Error('The device did not return any app');
+        }
+        AppLinks.appsCache.set(device.udid, { time: Date.now(), apps });
+        return apps;
+    }
 
     /**
      * Parse the output of the scrcpy "list_apps" option:

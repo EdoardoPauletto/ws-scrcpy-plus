@@ -26,7 +26,7 @@ There is no test suite (`npm test` is a stub). Verify changes by building and ru
 
 Debugging the server: `npm run dist:dev && cd dist && node --inspect-brk ./index.js` (optionally `DEBUG=*`). See `docs/debug.md`, including how to debug `scrcpy-server.jar` on a device.
 
-Runtime env vars: `WS_SCRCPY_CONFIG` (path to YAML/JSON config, schema in `src/types/Configuration.d.ts`, example in `config.example.yaml`), `WS_SCRCPY_PATHNAME`, `WS_SCRCPY_DEBUG`, and the iOS `WDA_*` / `APPIUM_*` vars documented in README.md.
+Runtime env vars: `WS_SCRCPY_MCP` / `WS_SCRCPY_MCP_TOKEN` (MCP endpoint, see below), `WS_SCRCPY_CONFIG` (path to YAML/JSON config, schema in `src/types/Configuration.d.ts`, example in `config.example.yaml`), `WS_SCRCPY_PATHNAME`, `WS_SCRCPY_DEBUG`, and the iOS `WDA_*` / `APPIUM_*` vars documented in README.md.
 
 Style: prettier with 4-space indent, single quotes, trailing commas, 120-char lines. Commit messages use conventional prefixes (`feat:`, `fix:`, `chore(deps):`).
 
@@ -42,7 +42,7 @@ All `.ts` files go through `ifdef-loader` using flags from `webpack/default.buil
 /// #endif
 ```
 
-Flags: `INCLUDE_GOOG`, `INCLUDE_APPL` (iOS, **off by default**), `INCLUDE_ADB_SHELL`, `INCLUDE_DEV_TOOLS`, `INCLUDE_FILE_LISTING`, `USE_BROADWAY`, `USE_H264_CONVERTER`, `USE_TINY_H264`, `USE_WEBCODECS`, `USE_WDA_MJPEG_SERVER` (currently suspended), `USE_QVH_SERVER`, `SCRCPY_LISTENS_ON_ALL_INTERFACES`, plus `PATHNAME` (injected as `__PATHNAME__`). Code inside a disabled block is stripped before type-checking, so to compile/verify iOS code you must enable `INCLUDE_APPL` in `build.config.override.json`. Feature modules are loaded via dynamic `import()` inside these blocks in both entry points.
+Flags: `INCLUDE_GOOG`, `INCLUDE_MCP`, `INCLUDE_APPL` (iOS, **off by default**), `INCLUDE_ADB_SHELL`, `INCLUDE_DEV_TOOLS`, `INCLUDE_FILE_LISTING`, `USE_BROADWAY`, `USE_H264_CONVERTER`, `USE_TINY_H264`, `USE_WEBCODECS`, `USE_WDA_MJPEG_SERVER` (currently suspended), `USE_QVH_SERVER`, `SCRCPY_LISTENS_ON_ALL_INTERFACES`, plus `PATHNAME` (injected as `__PATHNAME__`). Code inside a disabled block is stripped before type-checking, so to compile/verify iOS code you must enable `INCLUDE_APPL` in `build.config.override.json`. Feature modules are loaded via dynamic `import()` inside these blocks in both entry points.
 
 ## Architecture
 
@@ -66,6 +66,10 @@ Each Mw class (`src/server/mw/Mw.ts`) implements static `processRequest(ws, para
 The jar is official scrcpy v5.0.1 + `scrcpy-server/patches/*.patch` (rebuild with `scrcpy-server/build.sh`, runs in podman/docker). The patch adds the `com.genymobile.scrcpy.ws` package (`WsServer`, `WsStream`, …): one `WsStream` per display, reusing upstream `ScreenCapture`/`NewDisplayCapture` + `SurfaceEncoder` + `Controller`, shared by all clients of that display. Control messages use the upstream 5.x binary formats (each WebSocket message = one message), except ws-scrcpy's own types 101 (change stream settings, `VideoSettings` layout shared by `src/app/VideoSettings.ts` and `WsVideoSettings.java`) and 102 (file push). Device→browser messages are prefixed with `scrcpy_message`; the per-client `scrcpy_initial` message lists displays/streams/encoders and ends with the client id and the joined display id. `displayId = -1` requests a new virtual display, whose real id the client learns from that trailer. The settings end with a flags byte (keep active, flex display), then an optional `startApp` string: the package started (upstream `START_APP` control message) once a new virtual display exists, also reported back in the stream settings so clients can find the display running an app; a flex display is resized with control message 21 (`RESIZE_DISPLAY`). Audio is enabled per client with type 103 and arrives as raw PCM messages prefixed with `scrcpy_audio__` (one shared capture, `WsAudio`; played by `src/app/player/PcmAudioPlayer.ts`). Streams use `min_size_alignment=16` because Broadway ignores H.264 frame cropping. A client must not re-trigger encoder resets for unchanged settings: `StreamClientScrcpy` repeats its settings request until it gets the screen info. To modify the server: clone scrcpy at `v5.0.1`, `git am` the patch, change, then regenerate the patch with `git format-patch`.
 
 Shareable app links: `src/server/goog-device/AppLinks.ts` serves `GET <pathname><device>/<package>` (index.html with a `<base href>`), `api/goog/devices/<device>` (resolve by serial or model slug, starts the server) and `api/goog/devices/<device>/apps` (runs the jar with `list_apps=true cleanup=false`). In the browser, `AppStreamLauncher` joins the virtual display whose settings have that `startApp`, or creates one; `ConfigureScrcpy` passes its settings to the new window through localStorage (`AppLinkClient`).
+
+### MCP server
+
+`src/server/mcp/`: `McpServer` is a hand-written, dependency-free MCP endpoint (`POST <pathname>mcp`, Streamable HTTP, stateless JSON responses; `initialize`, `ping`, `tools/list`, `tools/call`), registered by `HttpServer` when `INCLUDE_MCP` is built in and `mcp.enabled` / `WS_SCRCPY_MCP=1` is set. It rejects foreign `Origin`s and checks the optional bearer token. `GoogTools` holds the Android tools (plain `adb shell` commands through `Device.runShellCommandAdbKit`: `input`, `uiautomator dump`, `monkey`, `logcat`…; screenshots through adbkit `screencap`, shrunk by the pure-JS `Png.ts`). A new tool = one more `McpTool` entry there; tool errors are thrown and reach the model as `isError` results. Test it with curl / `claude mcp add --transport http`; user docs in `docs/mcp.md`.
 
 ### Browser app
 

@@ -37,6 +37,15 @@ export interface ServerItem {
         | boolean;
 }
 
+export interface McpConfiguration {
+    // Expose the MCP endpoint (<pathname>mcp) to AI agents. Default: false (or WS_SCRCPY_MCP=1)
+    enabled?: boolean;
+    // When set, clients must send "Authorization: Bearer <token>" (or WS_SCRCPY_MCP_TOKEN)
+    token?: string;
+    // Offer the "shell" tool (any adb shell command). Default: true
+    shell?: boolean;
+}
+
 // The configuration file must contain a single object with this structure
 export interface Configuration {
     server?: ServerItem[];
@@ -45,4 +54,5 @@ export interface Configuration {
     runGoogTracker?: boolean;
     announceGoogTracker?: boolean;
     remoteHostList?: HostsItem[];
+    mcp?: McpConfiguration;
 }
