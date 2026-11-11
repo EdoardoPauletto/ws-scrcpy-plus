@@ -1,6 +1,7 @@
 import express, { Express, NextFunction, Request, Response } from 'express';
 import * as crypto from 'crypto';
 import { Config } from '../Config';
+import { AgentHub } from './AgentHub';
 
 const TAG = '[MCP]';
 // Newest first; the first one is offered to clients asking for a version that is not listed
@@ -27,6 +28,8 @@ export interface McpTool {
     inputSchema: Record<string, unknown>;
     // The tool only reads the state of the device
     readOnly?: boolean;
+    // Whether a successful call becomes a step of the macro being recorded (default: the tools that act)
+    recordable?: boolean;
     handler(args: McpToolArgs, context: McpContext): Promise<McpContent[] | string>;
 }
 
@@ -53,7 +56,21 @@ class RpcError extends Error {
  */
 export class McpServer {
     private static tools: Map<string, McpTool> = new Map();
+    // Tools that come and go (the saved macros)
+    private static toolProviders: Array<() => McpTool[]> = [];
     private static instructions: string[] = [];
+    // Called after every successful call of a tool
+    public static onToolSucceeded?: (tool: McpTool, args: McpToolArgs) => void;
+
+    public static addToolProvider(provider: () => McpTool[]): void {
+        this.toolProviders.push(provider);
+    }
+
+    private static allTools(): McpTool[] {
+        const tools = Array.from(this.tools.values());
+        this.toolProviders.forEach((provider) => tools.push(...provider()));
+        return tools;
+    }
 
     public static registerTools(tools: McpTool[], instructions?: string): void {
         tools.forEach((tool) => {
@@ -89,7 +106,12 @@ export class McpServer {
         console.log(TAG, `Endpoint: ${endpoint} (${token ? 'bearer token required' : 'no authorization'})`);
     }
 
-    private static checkAccess = (req: Request, res: Response, next: NextFunction): void => {
+    public static getContext(req: Request, base: string): McpContext {
+        const proto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0].trim() || req.protocol;
+        return { baseUrl: `${proto}://${req.headers.host}${base}` };
+    }
+
+    public static checkAccess = (req: Request, res: Response, next: NextFunction): void => {
         // A web page of another site must not be able to reach the devices through the browser of a user
         // (DNS rebinding, cross-site requests): browsers always send Origin with such requests
         const { origin, host } = req.headers;
@@ -128,8 +150,7 @@ export class McpServer {
             res.status(415).json(this.errorResponse(null, INVALID_REQUEST, 'Content-Type must be application/json'));
             return;
         }
-        const proto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0].trim() || req.protocol;
-        const context: McpContext = { baseUrl: `${proto}://${req.headers.host}${base}` };
+        const context = this.getContext(req, base);
         const body = req.body;
         const messages: unknown[] = Array.isArray(body) ? body : [body];
         const responses: JsonRpcResponse[] = [];
@@ -198,7 +219,7 @@ export class McpServer {
                 return {};
             case 'tools/list':
                 return {
-                    tools: Array.from(this.tools.values()).map((tool) => {
+                    tools: this.allTools().map((tool) => {
                         const { name, title, description, inputSchema, readOnly } = tool;
                         return {
                             name,
@@ -216,25 +237,43 @@ export class McpServer {
         }
     }
 
-    private static async callTool(params: Record<string, unknown>, context: McpContext): Promise<unknown> {
-        const { name } = params;
-        const tool = typeof name === 'string' ? this.tools.get(name) : undefined;
+    /**
+     * Runs a tool, for a client or for a macro. Throws what the tool throws.
+     */
+    public static async invoke(name: unknown, args: McpToolArgs, context: McpContext): Promise<McpContent[]> {
+        const tool = typeof name === 'string' ? this.allTools().find((item) => item.name === name) : undefined;
         if (!tool) {
             throw new RpcError(INVALID_PARAMS, `Unknown tool: ${name}`);
         }
-        const args = (params.arguments || {}) as McpToolArgs;
         const started = Date.now();
         // What an agent did to a device must be traceable
         const summary = JSON.stringify(args);
         const logLine = `${tool.name} ${summary.length > 300 ? `${summary.slice(0, 300)}…` : summary}`;
         try {
+            if (!tool.readOnly) {
+                AgentHub.assertRunning();
+            }
             const result = await tool.handler(args, context);
             console.log(TAG, `${logLine} (${Date.now() - started} ms)`);
-            const content: McpContent[] = typeof result === 'string' ? [{ type: 'text', text: result }] : result;
+            if (this.onToolSucceeded) {
+                this.onToolSucceeded(tool, args);
+            }
+            return typeof result === 'string' ? [{ type: 'text', text: result }] : result;
+        } catch (error: any) {
+            console.log(TAG, `${logLine} failed: ${error.message}`);
+            throw error;
+        }
+    }
+
+    private static async callTool(params: Record<string, unknown>, context: McpContext): Promise<unknown> {
+        try {
+            const content = await this.invoke(params.name, (params.arguments || {}) as McpToolArgs, context);
             return { content, isError: false };
         } catch (error: any) {
+            if (error instanceof RpcError) {
+                throw error;
+            }
             // Errors of a tool go back to the model, which can correct itself
-            console.log(TAG, `${logLine} failed: ${error.message}`);
             return { content: [{ type: 'text', text: `Error: ${error.message}` }], isError: true };
         }
     }

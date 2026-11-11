@@ -8,6 +8,13 @@ window.onload = async function (): Promise<void> {
     const parsedQuery = new URLSearchParams(hash);
     const action = parsedQuery.get('action');
 
+    /// #if INCLUDE_MCP
+    {
+        const { AgentOverlay } = await import('./client/AgentOverlay');
+        AgentOverlay.start();
+    }
+    /// #endif
+
     /// #if USE_BROADWAY
     const { BroadwayPlayer } = await import('./player/BroadwayPlayer');
     StreamClientScrcpy.registerPlayer(BroadwayPlayer);

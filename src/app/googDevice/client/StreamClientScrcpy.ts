@@ -381,6 +381,13 @@ export class StreamClientScrcpy
         deviceView.appendChild(moreBox);
         player.setParent(video);
         player.pause();
+        /// #if INCLUDE_MCP
+        const touchable = player.getTouchableElement();
+        import('../../client/AgentOverlay').then(({ AgentOverlay }) => {
+            const getDisplayId = () => (this.player ? this.player.getVideoSettings().displayId : 0);
+            AgentOverlay.attachStream(udid, getDisplayId, video, touchable);
+        });
+        /// #endif
 
         document.body.appendChild(deviceView);
         if (fitToScreen) {

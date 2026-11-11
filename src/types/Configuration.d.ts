@@ -44,6 +44,8 @@ export interface McpConfiguration {
     token?: string;
     // Offer the "shell" tool (any adb shell command). Default: true
     shell?: boolean;
+    // Where the macros are stored (or WS_SCRCPY_MACROS_DIR). Default: ~/.ws-scrcpy/macros
+    macrosDir?: string;
 }
 
 // The configuration file must contain a single object with this structure

@@ -5,8 +5,13 @@ import { ControlCenter } from '../goog-device/services/ControlCenter';
 import { Config } from '../Config';
 import { DeviceState } from '../../common/DeviceState';
 import { deviceSlug, PACKAGE_NAME_RE } from '../../common/AppLink';
+import KeyEvent from '../../app/googDevice/android/KeyEvent';
+import { AgentAction } from '../../common/AgentEvents';
+import { AgentHub } from './AgentHub';
+import { Macros } from './Macros';
 import { McpContent, McpContext, McpTool, McpToolArgs } from './McpServer';
-import { decodePng, encodePng, scaleDown } from './Png';
+import { decodePng, encodePng, RgbImage, scaleDown } from './Png';
+import { ScrcpySession } from './ScrcpySession';
 
 const COMMAND_TIMEOUT = 30000;
 const MAX_OUTPUT = 20000;
@@ -17,16 +22,29 @@ export const GOOG_INSTRUCTIONS = [
     'Tools to see and control the Android devices connected to this ws-scrcpy server.',
     'Usual loop: look (`get_ui` is cheap and gives exact coordinates; `screenshot` shows what has no text),',
     'act (`tap`, `swipe`, `type_text`, `press_key`, `launch_app`, `open_url`), then look again to check the result.',
-    'Coordinates are always device pixels: a screenshot is scaled down, its text says by how much.',
+    'Coordinates are always pixels of the display: a screenshot is scaled down, its text says by how much.',
     'The `device` argument (serial or model, see `list_devices`) can be omitted when a single device is connected.',
-    '`device_status` tells if the screen is off or locked: `wake_up` turns it on and dismisses a lock screen ' +
-        'without PIN (a PIN, pattern or fingerprint needs the user).',
+    '`device_status` tells if the screen is off or locked: `wake_up` turns it on and dismisses a lock screen',
+    'without PIN (a PIN, pattern or fingerprint needs the user).',
+    'To work without taking over the screen of the user, `open_virtual_display` (optionally with an app) and pass',
+    'its `display` to the other tools: the main display stays free. Only screenshots see a virtual display.',
+    'A task that will be repeated can be saved as a macro: `record_macro`, do it once, `save_macro`; then',
+    '`run_macro` replays it in seconds. Check `list_macros` before doing by hand what a macro already does.',
+    'People watch the agent in the web interface and can press Stop there: then the tools that act are refused.',
 ].join(' ');
 
 const DEVICE_PROPERTY = {
     type: 'string',
     description: 'Serial or model of the device (see list_devices). Optional when a single device is connected.',
 };
+
+const DISPLAY_PROPERTY = {
+    type: 'integer',
+    description: 'Display to use: omit for the main display, or the id returned by open_virtual_display.',
+};
+
+const SCREEN_SIZE_TTL = 10000;
+const screenSizes: Map<string, { time: number; width: number; height: number }> = new Map();
 
 type UiElement = {
     cls: string;
@@ -152,14 +170,78 @@ function shell(device: Device, command: string, timeout = COMMAND_TIMEOUT): Prom
 }
 
 async function screenSize(device: Device): Promise<{ width: number; height: number }> {
-    const output = await shell(device, 'wm size');
-    // "Override size" (after the physical one) is the one in use
+    const cached = screenSizes.get(device.udid);
+    if (cached && Date.now() - cached.time < SCREEN_SIZE_TTL) {
+        return cached;
+    }
+    // The current size follows the rotation; `wm size` (portrait) is the fallback
+    const output = await shell(device, 'dumpsys window displays | grep -m 1 -o "cur=[0-9]*x[0-9]*" || wm size');
     const sizes = output.match(/(\d+)x(\d+)/g);
     if (!sizes) {
         throw Error(`Unknown screen size: ${output}`);
     }
     const [width, height] = sizes[sizes.length - 1].split('x').map((value) => parseInt(value, 10));
-    return { width, height };
+    const size = { width, height };
+    screenSizes.set(device.udid, { time: Date.now(), ...size });
+    return size;
+}
+
+function optDisplay(args: McpToolArgs): number {
+    return optInt(args, 'display', 0, 1000000) || 0;
+}
+
+// The scrcpy connection of the agent to a display other than the main one (or to the main one, when adb is not enough)
+async function sessionFor(device: Device, display: number): Promise<ScrcpySession> {
+    return ScrcpySession.get(device.udid, display) || ScrcpySession.open(device, { displayId: display });
+}
+
+async function displaySize(device: Device, display: number): Promise<{ width: number; height: number }> {
+    return display ? (await sessionFor(device, display)).size : screenSize(device);
+}
+
+// Shown live to the people watching the device in the web interface
+async function notify(
+    device: Device,
+    display: number,
+    action: Pick<AgentAction, 'kind' | 'label'> & Partial<AgentAction>,
+): Promise<void> {
+    let size: { width?: number; height?: number } = {};
+    if (action.x !== undefined) {
+        size = await displaySize(device, display).catch(() => ({}));
+    }
+    AgentHub.emitAction({ udid: device.udid, device: slugOf(device), displayId: display, ...size, ...action });
+}
+
+function keycodeOf(key: string): number {
+    if (/^\d+$/.test(key)) {
+        return parseInt(key, 10);
+    }
+    const code = (KeyEvent as unknown as Record<string, number>)[`KEYCODE_${key}`];
+    if (typeof code !== 'number') {
+        throw Error(`Unknown key "${key}"`);
+    }
+    return code;
+}
+
+function toScreenshot(full: RgbImage, maxSize: number, display: { width: number; height: number }): McpContent[] {
+    const scaled = scaleDown(full, maxSize);
+    const fx = display.width / scaled.width;
+    const fy = display.height / scaled.height;
+    let info = `Screenshot ${scaled.width}x${scaled.height}`;
+    if (Math.abs(fx - 1) < 0.001 && Math.abs(fy - 1) < 0.001) {
+        info += ': image coordinates are display pixels.';
+    } else {
+        info += ` of a ${display.width}x${display.height} display. Coordinates for tap and swipe: `;
+        // The video of a virtual display is rounded to multiples of 16: the two factors may differ
+        info +=
+            Math.abs(fx - fy) / fx < 0.003
+                ? `image coordinates x ${fx.toFixed(4)}.`
+                : `x = image x times ${fx.toFixed(4)}, y = image y times ${fy.toFixed(4)}.`;
+    }
+    return [
+        { type: 'text', text: info },
+        { type: 'image', data: encodePng(scaled).toString('base64'), mimeType: 'image/png' },
+    ];
 }
 
 function decodeEntities(value: string): string {
@@ -293,6 +375,26 @@ function findByText(elements: UiElement[], query: string): UiElement[] {
     return elements.filter((element) => labels(element).some((label) => label.includes(wanted)));
 }
 
+async function findOnScreen(device: Device, text: string, timeoutSeconds: number): Promise<UiElement[]> {
+    const deadline = Date.now() + timeoutSeconds * 1000;
+    for (;;) {
+        // A screen in the middle of a transition has no hierarchy yet
+        const matches = await dumpUi(device).then(
+            (elements) => findByText(elements, text),
+            (error) => {
+                if (Date.now() >= deadline) {
+                    throw error;
+                }
+                return [];
+            },
+        );
+        if (matches.length || Date.now() >= deadline) {
+            return matches;
+        }
+        AgentHub.assertRunning();
+    }
+}
+
 async function takeScreenshot(device: Device, maxSize: number): Promise<McpContent[]> {
     const client = AdbExtended.createClient();
     const png: Buffer = await withTimeout(
@@ -303,27 +405,15 @@ async function takeScreenshot(device: Device, maxSize: number): Promise<McpConte
     if (!png.length) {
         throw Error('The device returned an empty screenshot (protected content, or the screen is off)');
     }
-    let data = png;
-    let info: string;
     try {
         const full = decodePng(png);
-        const scaled = scaleDown(full, maxSize);
-        data = encodePng(scaled);
-        if (scaled === full) {
-            info = `Screenshot ${full.width}x${full.height}, same as the screen: image coordinates are device pixels.`;
-        } else {
-            const factor = (full.width / scaled.width).toFixed(4);
-            info =
-                `Screenshot ${scaled.width}x${scaled.height} of a ${full.width}x${full.height} screen. ` +
-                `Device coordinates (tap, swipe) = image coordinates x ${factor}.`;
-        }
+        return toScreenshot(full, maxSize, full);
     } catch (error: any) {
-        info = `Screenshot at the size of the screen (not scaled: ${error.message}).`;
+        return [
+            { type: 'text', text: `Screenshot at the size of the screen (not scaled: ${error.message}).` },
+            { type: 'image', data: png.toString('base64'), mimeType: 'image/png' },
+        ];
     }
-    return [
-        { type: 'text', text: info },
-        { type: 'image', data: data.toString('base64'), mimeType: 'image/png' },
-    ];
 }
 
 function parseStatus(output: string): Record<string, unknown> {
@@ -429,13 +519,15 @@ const tools: McpTool[] = [
         name: 'screenshot',
         title: 'Screenshot',
         description:
-            'Takes a screenshot of the main display, scaled down for the model. Its text gives the factor that ' +
-            'turns image coordinates into the device coordinates expected by tap and swipe. Prefer get_ui when ' +
-            'the screen is made of standard widgets: it is cheaper and its coordinates are exact.',
+            'Takes a screenshot of the main display or of a virtual display ("display"), scaled down for the ' +
+            'model. Its text gives the factor that turns image coordinates into the coordinates expected by ' +
+            'tap and swipe. On the main display prefer get_ui when the screen is made of standard widgets: it ' +
+            'is cheaper and its coordinates are exact.',
         inputSchema: {
             type: 'object',
             properties: {
                 device: DEVICE_PROPERTY,
+                display: DISPLAY_PROPERTY,
                 max_size: {
                     type: 'integer',
                     description: `Longest side of the image in pixels (default ${DEFAULT_SCREENSHOT_SIZE}; more to read small text).`,
@@ -447,16 +539,23 @@ const tools: McpTool[] = [
         readOnly: true,
         handler: async (args): Promise<McpContent[]> => {
             const device = resolveDevice(args);
-            return takeScreenshot(device, optInt(args, 'max_size', 128, 4096) || DEFAULT_SCREENSHOT_SIZE);
+            const display = optDisplay(args);
+            const maxSize = optInt(args, 'max_size', 128, 4096) || DEFAULT_SCREENSHOT_SIZE;
+            if (display) {
+                const session = await sessionFor(device, display);
+                return toScreenshot(await session.screenshot(), maxSize, session.size);
+            }
+            return takeScreenshot(device, maxSize);
         },
     },
     {
         name: 'get_ui',
         title: 'Read the screen (UI elements)',
         description:
-            'Lists the elements on screen from the accessibility tree: class, text, description, id, center ' +
-            '@(x,y) in device pixels and state (clickable, editable, checked…). Takes 2-3 s. Not available ' +
-            'while the screen keeps changing (video, games) and blind to custom-drawn content: use screenshot.',
+            'Lists the elements on the main display from the accessibility tree: class, text, description, id, ' +
+            'center @(x,y) in pixels and state (clickable, editable, checked…). Takes 2-3 s. Not available ' +
+            'while the screen keeps changing (video, games), blind to custom-drawn content and to virtual ' +
+            'displays: use screenshot.',
         inputSchema: {
             type: 'object',
             properties: {
@@ -470,6 +569,9 @@ const tools: McpTool[] = [
         readOnly: true,
         handler: async (args): Promise<string> => {
             const device = resolveDevice(args);
+            if (optDisplay(args)) {
+                throw Error('get_ui only sees the main display: use screenshot for a virtual display');
+            }
             const filter = optString(args, 'filter')?.toLowerCase();
             let elements = await dumpUi(device);
             const total = elements.length;
@@ -485,30 +587,75 @@ const tools: McpTool[] = [
         },
     },
     {
-        name: 'tap',
-        title: 'Tap',
+        name: 'wait_for',
+        title: 'Wait for an element',
         description:
-            'Taps at x,y (device pixels), or on the element whose text or description matches "text" (exact ' +
-            'match first, then contains; looked up with get_ui). "duration_ms" makes it a long press.',
+            'Waits until an element with this text or description is on the main display (or, with "gone", ' +
+            'until it is not any more): a page finished loading, a dialog appeared. Recorded in macros.',
         inputSchema: {
             type: 'object',
             properties: {
                 device: DEVICE_PROPERTY,
+                text: { type: 'string' },
+                gone: { type: 'boolean', description: 'Wait until the element disappears instead.' },
+                timeout_s: { type: 'integer', description: 'Default 15.' },
+            },
+            required: ['text'],
+        },
+        readOnly: true,
+        recordable: true,
+        handler: async (args): Promise<string> => {
+            const device = resolveDevice(args);
+            const text = reqString(args, 'text');
+            const gone = args.gone === true;
+            const timeout = optInt(args, 'timeout_s', 1, 300) || 15;
+            const deadline = Date.now() + timeout * 1000;
+            for (;;) {
+                const matches = await dumpUi(device).then(
+                    (elements) => findByText(elements, text),
+                    () => undefined,
+                );
+                if (matches && !!matches.length !== gone) {
+                    return gone ? `"${text}" is gone` : `On screen: ${formatElement(matches[0])}`;
+                }
+                if (Date.now() >= deadline) {
+                    throw Error(`"${text}" is ${gone ? 'still' : 'not'} on screen after ${timeout} s`);
+                }
+            }
+        },
+    },
+    {
+        name: 'tap',
+        title: 'Tap',
+        description:
+            'Taps at x,y (pixels of the display), or on the element of the main display whose text or ' +
+            'description matches "text" (exact match first, then contains; looked up with get_ui, waiting up ' +
+            'to "timeout_s" for it). "duration_ms" makes it a long press.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                device: DEVICE_PROPERTY,
+                display: DISPLAY_PROPERTY,
                 x: { type: 'integer' },
                 y: { type: 'integer' },
                 text: { type: 'string', description: 'Text or description of the element to tap, instead of x,y.' },
+                timeout_s: { type: 'integer', description: 'How long to wait for the "text" element (default 0).' },
                 duration_ms: { type: 'integer', description: 'Hold time for a long press (e.g. 800).' },
             },
         },
         handler: async (args): Promise<string> => {
             const device = resolveDevice(args);
+            const display = optDisplay(args);
             const duration = optInt(args, 'duration_ms', 0, 10000);
             const text = optString(args, 'text');
             let x = optInt(args, 'x', 0, 100000);
             let y = optInt(args, 'y', 0, 100000);
             let note = '';
             if (text) {
-                const matches = findByText(await dumpUi(device), text);
+                if (display) {
+                    throw Error('Tapping by "text" only works on the main display: use x,y from a screenshot');
+                }
+                const matches = await findOnScreen(device, text, optInt(args, 'timeout_s', 0, 300) || 0);
                 if (!matches.length) {
                     throw Error(`No element with the text "${text}" on screen (see get_ui)`);
                 }
@@ -522,10 +669,16 @@ const tools: McpTool[] = [
             if (x === undefined || y === undefined) {
                 throw Error('Pass "x" and "y", or "text"');
             }
-            const command = duration ? `input swipe ${x} ${y} ${x} ${y} ${duration}` : `input tap ${x} ${y}`;
-            const output = await shell(device, command);
-            if (output) {
-                throw Error(output);
+            // Before the tap: people see where it is going to land
+            await notify(device, display, { kind: 'tap', x, y, duration, label: text ? `tap "${text}"` : 'tap' });
+            if (display) {
+                await (await sessionFor(device, display)).tap(x, y, duration);
+            } else {
+                const command = duration ? `input swipe ${x} ${y} ${x} ${y} ${duration}` : `input tap ${x} ${y}`;
+                const output = await shell(device, command);
+                if (output) {
+                    throw Error(output);
+                }
             }
             return `${duration ? 'Long-pressed' : 'Tapped'} (${x},${y})${note}`;
         },
@@ -534,12 +687,14 @@ const tools: McpTool[] = [
         name: 'swipe',
         title: 'Swipe / scroll',
         description:
-            'Swipes from x1,y1 to x2,y2 (device pixels), or across the middle of the screen in a "direction": ' +
-            'the direction is the one of the finger, so "up" scrolls the content down (shows what is below).',
+            'Swipes from x1,y1 to x2,y2 (pixels of the display), or across the middle of the screen in a ' +
+            '"direction": the direction is the one of the finger, so "up" scrolls the content down (shows ' +
+            'what is below).',
         inputSchema: {
             type: 'object',
             properties: {
                 device: DEVICE_PROPERTY,
+                display: DISPLAY_PROPERTY,
                 direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
                 x1: { type: 'integer' },
                 y1: { type: 'integer' },
@@ -550,11 +705,12 @@ const tools: McpTool[] = [
         },
         handler: async (args): Promise<string> => {
             const device = resolveDevice(args);
+            const display = optDisplay(args);
             const duration = optInt(args, 'duration_ms', 1, 10000) || 300;
             const direction = optString(args, 'direction');
             let points = ['x1', 'y1', 'x2', 'y2'].map((name) => optInt(args, name, 0, 100000));
             if (direction) {
-                const { width, height } = await screenSize(device);
+                const { width, height } = await displaySize(device, display);
                 const cx = Math.round(width / 2);
                 const cy = Math.round(height / 2);
                 const dx = Math.round(width * 0.35);
@@ -573,23 +729,39 @@ const tools: McpTool[] = [
             if (points.some((point) => point === undefined)) {
                 throw Error('Pass "direction", or "x1", "y1", "x2" and "y2"');
             }
-            const output = await shell(device, `input swipe ${points.join(' ')} ${duration}`);
-            if (output) {
-                throw Error(output);
+            const [x1, y1, x2, y2] = points as number[];
+            await notify(device, display, {
+                kind: 'swipe',
+                x: x1,
+                y: y1,
+                x2,
+                y2,
+                duration,
+                label: direction ? `swipe ${direction}` : 'swipe',
+            });
+            if (display) {
+                await (await sessionFor(device, display)).swipe(x1, y1, x2, y2, duration);
+            } else {
+                const output = await shell(device, `input swipe ${x1} ${y1} ${x2} ${y2} ${duration}`);
+                if (output) {
+                    throw Error(output);
+                }
             }
-            return `Swiped (${points[0]},${points[1]}) -> (${points[2]},${points[3]}) in ${duration} ms`;
+            return `Swiped (${x1},${y1}) -> (${x2},${y2}) in ${duration} ms`;
         },
     },
     {
         name: 'type_text',
         title: 'Type text',
         description:
-            'Types text into the focused field (tap it first). ASCII only: accented letters and emoji are not ' +
-            'supported by the Android input command. "submit" presses Enter at the end.',
+            'Types text into the focused field (tap it first). Plain ASCII is typed key by key; anything else ' +
+            '(accents, emoji) is pasted, which replaces the clipboard of the device. "submit" presses Enter at ' +
+            'the end.',
         inputSchema: {
             type: 'object',
             properties: {
                 device: DEVICE_PROPERTY,
+                display: DISPLAY_PROPERTY,
                 text: { type: 'string' },
                 submit: { type: 'boolean', description: 'Press Enter after the text.' },
             },
@@ -597,32 +769,47 @@ const tools: McpTool[] = [
         },
         handler: async (args): Promise<string> => {
             const device = resolveDevice(args);
+            const display = optDisplay(args);
             const text = reqString(args, 'text');
-            const unsupported = text.match(/[^\x20-\x7e\n]/);
-            if (unsupported) {
-                throw Error(
-                    `"${unsupported[0]}" cannot be typed: the Android input command only accepts ASCII. ` +
-                        'Type it without accents, or use the on-screen keyboard with tap.',
-                );
-            }
-            const commands: string[] = [];
-            text.split('\n').forEach((line, index) => {
-                if (index > 0) {
+            const submit = args.submit === true;
+            const ascii = /^[\x20-\x7e\n]*$/.test(text);
+            const shown = text.length > 40 ? `${text.slice(0, 40)}…` : text;
+            await notify(device, display, { kind: 'text', label: `type "${shown.replace(/\n/g, '⏎')}"` });
+            if (display || !ascii) {
+                // The Android input command only knows ASCII: the rest goes through scrcpy
+                const session = await sessionFor(device, display);
+                const lines = text.split('\n');
+                for (let index = 0; index < lines.length; index++) {
+                    if (index > 0) {
+                        await session.key(KeyEvent.KEYCODE_ENTER);
+                    }
+                    if (lines[index]) {
+                        await session.text(lines[index]);
+                    }
+                }
+                if (submit) {
+                    await session.key(KeyEvent.KEYCODE_ENTER);
+                }
+            } else {
+                const commands: string[] = [];
+                text.split('\n').forEach((line, index) => {
+                    if (index > 0) {
+                        commands.push('input keyevent KEYCODE_ENTER');
+                    }
+                    if (line) {
+                        // `input text` takes %s for a space
+                        commands.push(`input text ${shellQuote(line.replace(/ /g, '%s'))}`);
+                    }
+                });
+                if (submit) {
                     commands.push('input keyevent KEYCODE_ENTER');
                 }
-                if (line) {
-                    // `input text` takes %s for a space
-                    commands.push(`input text ${shellQuote(line.replace(/ /g, '%s'))}`);
+                const output = await shell(device, commands.join(' && '));
+                if (output) {
+                    throw Error(output);
                 }
-            });
-            if (args.submit === true) {
-                commands.push('input keyevent KEYCODE_ENTER');
             }
-            const output = await shell(device, commands.join(' && '));
-            if (output) {
-                throw Error(output);
-            }
-            return `Typed ${text.length} character(s)${args.submit === true ? ' and pressed Enter' : ''}`;
+            return `Typed ${text.length} character(s)${submit ? ' and pressed Enter' : ''}`;
         },
     },
     {
@@ -636,6 +823,7 @@ const tools: McpTool[] = [
             type: 'object',
             properties: {
                 device: DEVICE_PROPERTY,
+                display: DISPLAY_PROPERTY,
                 key: { type: 'string' },
                 repeat: { type: 'integer', minimum: 1, maximum: 50 },
             },
@@ -643,6 +831,7 @@ const tools: McpTool[] = [
         },
         handler: async (args): Promise<string> => {
             const device = resolveDevice(args);
+            const display = optDisplay(args);
             const key = reqString(args, 'key')
                 .trim()
                 .toUpperCase()
@@ -651,10 +840,19 @@ const tools: McpTool[] = [
                 throw Error(`"${key}" is not a key name`);
             }
             const repeat = optInt(args, 'repeat', 1, 50) || 1;
-            const code = /^\d+$/.test(key) ? key : `KEYCODE_${key}`;
-            const output = await shell(device, `input keyevent ${new Array(repeat).fill(code).join(' ')}`);
-            if (output) {
-                throw Error(output);
+            await notify(device, display, { kind: 'key', label: `key ${key}${repeat > 1 ? ` x${repeat}` : ''}` });
+            if (display) {
+                const session = await sessionFor(device, display);
+                const keycode = keycodeOf(key);
+                for (let index = 0; index < repeat; index++) {
+                    await session.key(keycode);
+                }
+            } else {
+                const code = /^\d+$/.test(key) ? key : `KEYCODE_${key}`;
+                const output = await shell(device, `input keyevent ${new Array(repeat).fill(code).join(' ')}`);
+                if (output) {
+                    throw Error(output);
+                }
             }
             return `Pressed ${key}${repeat > 1 ? ` x${repeat}` : ''}`;
         },
@@ -688,15 +886,38 @@ const tools: McpTool[] = [
     {
         name: 'launch_app',
         title: 'Launch an app',
-        description: 'Starts an app (or brings it to the front) on the main display, by package name.',
+        description:
+            'Starts an app (or brings it to the front) by package name, on the main display or on a virtual ' +
+            'display ("display").',
         inputSchema: {
             type: 'object',
-            properties: { device: DEVICE_PROPERTY, package: { type: 'string' } },
+            properties: { device: DEVICE_PROPERTY, display: DISPLAY_PROPERTY, package: { type: 'string' } },
             required: ['package'],
         },
         handler: async (args): Promise<string> => {
             const device = resolveDevice(args);
+            const display = optDisplay(args);
             const packageName = reqPackage(args);
+            await notify(device, display, { kind: 'app', label: `launch ${packageName}` });
+            if (display) {
+                await sessionFor(device, display);
+                const component = (
+                    await shell(
+                        device,
+                        `cmd package resolve-activity --brief -c android.intent.category.LAUNCHER ${packageName} 2>&1`,
+                    )
+                )
+                    .split('\n')
+                    .pop();
+                if (!component || !component.includes('/')) {
+                    throw Error(`Cannot launch ${packageName}: it has no launcher activity`);
+                }
+                const output = await shell(device, `am start --display ${display} -n ${shellQuote(component)} 2>&1`);
+                if (/Error|Exception/.test(output)) {
+                    throw Error(`Cannot launch ${packageName}: ${truncate(output, 500)}`);
+                }
+                return `Launched ${packageName} on display ${display}`;
+            }
             const output = await shell(device, `monkey -p ${packageName} -c android.intent.category.LAUNCHER 1 2>&1`);
             if (!/Events injected: 1/.test(output)) {
                 throw Error(`Cannot launch ${packageName}: ${truncate(output, 500)}`);
@@ -716,6 +937,7 @@ const tools: McpTool[] = [
         handler: async (args): Promise<string> => {
             const device = resolveDevice(args);
             const packageName = reqPackage(args);
+            await notify(device, 0, { kind: 'app', label: `stop ${packageName}` });
             const output = await shell(device, `am force-stop ${packageName} 2>&1`);
             if (output) {
                 throw Error(output);
@@ -726,23 +948,140 @@ const tools: McpTool[] = [
     {
         name: 'open_url',
         title: 'Open a URL',
-        description: 'Opens a URL on the device: a web page in the browser, or a deep link (app://…, geo:, tel:…).',
+        description:
+            'Opens a URL on the device: a web page in the browser, or a deep link (app://…, geo:, tel:…), on ' +
+            'the main display or on a virtual display ("display").',
         inputSchema: {
             type: 'object',
-            properties: { device: DEVICE_PROPERTY, url: { type: 'string' } },
+            properties: { device: DEVICE_PROPERTY, display: DISPLAY_PROPERTY, url: { type: 'string' } },
             required: ['url'],
         },
         handler: async (args): Promise<string> => {
             const device = resolveDevice(args);
+            const display = optDisplay(args);
             const url = reqString(args, 'url');
             if (!/^[a-zA-Z][\w+.-]*:/.test(url)) {
                 throw Error('"url" must start with a scheme (https://…)');
             }
-            const output = await shell(device, `am start -a android.intent.action.VIEW -d ${shellQuote(url)} 2>&1`);
+            await notify(device, display, {
+                kind: 'app',
+                label: `open ${url.length > 60 ? `${url.slice(0, 60)}…` : url}`,
+            });
+            if (display) {
+                await sessionFor(device, display);
+            }
+            const output = await shell(
+                device,
+                `am start${display ? ` --display ${display}` : ''} -a android.intent.action.VIEW -d ${shellQuote(
+                    url,
+                )} 2>&1`,
+            );
             if (/Error|Exception/.test(output)) {
                 throw Error(truncate(output, 500));
             }
             return `Opened ${url}`;
+        },
+    },
+    {
+        name: 'list_displays',
+        title: 'List displays',
+        description:
+            'Lists the displays of the device: the main one (0) and the virtual ones, opened by the agent or ' +
+            'by people from the web interface, with their size and app.',
+        inputSchema: { type: 'object', properties: { device: DEVICE_PROPERTY } },
+        readOnly: true,
+        handler: async (args): Promise<string> => {
+            const device = resolveDevice(args);
+            const displays = await ScrcpySession.listDisplays(device);
+            return JSON.stringify(
+                displays.map((display) => {
+                    const session = ScrcpySession.get(device.udid, display.displayId);
+                    return {
+                        display: display.displayId,
+                        size: `${display.width}x${display.height}`,
+                        app: display.app,
+                        viewers: display.connections,
+                        // The agent is connected to it; "owned": it disappears with close_virtual_display
+                        agent: session ? (session.ownsDisplay ? 'owned' : 'attached') : undefined,
+                    };
+                }),
+                null,
+                2,
+            );
+        },
+    },
+    {
+        name: 'open_virtual_display',
+        title: 'Open a virtual display',
+        description:
+            'Creates a virtual display on the device, invisible on its screen, optionally starting an app on ' +
+            'it: the agent works there while the person keeps using the phone. Returns its id, to pass as ' +
+            '"display" to screenshot, tap, swipe, type_text, press_key, launch_app and open_url (get_ui and ' +
+            'tap by text do not see it). With "app", an already open display of that app is reused, and ' +
+            'people can watch it with the returned link. The device must be awake (wake_up). Close it with ' +
+            'close_virtual_display when done.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                device: DEVICE_PROPERTY,
+                app: { type: 'string', description: 'Package of the app to start on it (see list_apps).' },
+                width: { type: 'integer', description: 'Default: like the main display.' },
+                height: { type: 'integer' },
+                dpi: { type: 'integer' },
+            },
+        },
+        handler: async (args, context: McpContext): Promise<string> => {
+            const device = resolveDevice(args);
+            const app = optString(args, 'app') ? reqPackage({ package: args.app }) : undefined;
+            const session = await ScrcpySession.open(device, {
+                app,
+                width: optInt(args, 'width', 100, 8192),
+                height: optInt(args, 'height', 100, 8192),
+                dpi: optInt(args, 'dpi', 60, 1000),
+            });
+            Macros.noteVirtualDisplay(session.displayId);
+            const { width, height } = session.size;
+            await notify(device, session.displayId, {
+                kind: 'display',
+                label: `virtual display ${session.displayId}${app ? ` with ${app}` : ''}`,
+            });
+            const lines = [
+                `Display ${session.displayId} (${width}x${height}) is ready${
+                    session.ownsDisplay ? '' : ': it was already open, and is shared with the people watching it'
+                }.`,
+                `Pass "display": ${session.displayId} to screenshot, tap, swipe, type_text, press_key, launch_app, open_url.`,
+            ];
+            if (session.app) {
+                const link = `${context.baseUrl}${encodeURIComponent(slugOf(device))}/${session.app}`;
+                lines.push(`People can watch and control it at ${link}`);
+            }
+            const power = await shell(device, 'dumpsys power | grep -E "mWakefulness="').catch(() => '');
+            if (power && !/mWakefulness=Awake/.test(power)) {
+                lines.push('Warning: the device is asleep, so the display stays black: call wake_up.');
+            }
+            return lines.join('\n');
+        },
+    },
+    {
+        name: 'close_virtual_display',
+        title: 'Close a virtual display',
+        description:
+            'Releases a display opened with open_virtual_display: it is destroyed with its apps, unless ' +
+            'somebody else is still watching it.',
+        inputSchema: {
+            type: 'object',
+            properties: { device: DEVICE_PROPERTY, display: DISPLAY_PROPERTY },
+            required: ['display'],
+        },
+        handler: async (args): Promise<string> => {
+            const device = resolveDevice(args);
+            const display = optDisplay(args);
+            const session = ScrcpySession.get(device.udid, display);
+            if (!session) {
+                return `Display ${display} was not open`;
+            }
+            session.close();
+            return `Closed display ${display}`;
         },
     },
     {
@@ -832,6 +1171,10 @@ const shellTool: McpTool = {
         const device = resolveDevice(args);
         const command = reqString(args, 'command');
         const timeout = (optInt(args, 'timeout_s', 1, 300) || 30) * 1000;
+        await notify(device, 0, {
+            kind: 'app',
+            label: `shell: ${command.length > 60 ? `${command.slice(0, 60)}…` : command}`,
+        });
         const output = await shell(device, `{ ${command}\n} 2>&1`, timeout);
         return output ? truncate(output) : '(no output)';
     },

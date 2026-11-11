@@ -83,6 +83,12 @@ export class HttpServer extends TypedEmitter<HttpServerEvents> implements Servic
             const { getGoogTools, GOOG_INSTRUCTIONS } = await import('../mcp/GoogTools');
             McpServer.registerTools(getGoogTools(), GOOG_INSTRUCTIONS);
             /// #endif
+            const { Macros } = await import('../mcp/Macros');
+            const { AgentHub } = await import('../mcp/AgentHub');
+            const base = PATHNAME.endsWith('/') ? PATHNAME : `${PATHNAME}/`;
+            Macros.init();
+            Macros.register(this.mainApp, base);
+            AgentHub.register(this.mainApp, base);
             McpServer.register(this.mainApp, PATHNAME);
         }
         /// #endif

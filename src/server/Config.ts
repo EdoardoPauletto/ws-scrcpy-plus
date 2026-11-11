@@ -1,5 +1,6 @@
 import * as process from 'process';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { Configuration, HostItem, McpConfiguration, ServerItem } from '../types/Configuration';
 import { EnvName } from './EnvName';
@@ -153,12 +154,16 @@ export class Config {
 
     // The environment variables win over the configuration file
     public get mcp(): Required<McpConfiguration> {
-        const { enabled, token, shell } = this.fullConfig.mcp || {};
+        const { enabled, token, shell, macrosDir } = this.fullConfig.mcp || {};
         const envEnabled = process.env[EnvName.WS_SCRCPY_MCP];
         return {
             enabled: envEnabled !== undefined ? /^(1|true|yes|on)$/i.test(envEnabled.trim()) : enabled === true,
             token: process.env[EnvName.WS_SCRCPY_MCP_TOKEN] || token || '',
             shell: shell !== false,
+            macrosDir:
+                process.env[EnvName.WS_SCRCPY_MACROS_DIR] ||
+                macrosDir ||
+                path.join(os.homedir(), '.ws-scrcpy', 'macros'),
         };
     }
 

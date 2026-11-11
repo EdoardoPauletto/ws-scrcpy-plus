@@ -479,8 +479,10 @@ pathname of the server, CORS enabled):
 With `WS_SCRCPY_MCP=1` the server exposes a [Model Context Protocol][mcp]
 endpoint (`POST /mcp`, Streamable HTTP) that lets AI agents such as Claude see
 and drive the Android devices: screenshots, UI elements, taps, text, apps,
-logcat, shell. Disabled by default, optional bearer token
-(`WS_SCRCPY_MCP_TOKEN`).
+logcat, shell. An agent can work on a virtual display of its own while the phone
+stays free, people see what it does in the web interface and can stop it, and a
+task done once can be saved as a macro, replayed by a tool call or a webhook.
+Disabled by default, optional bearer token (`WS_SCRCPY_MCP_TOKEN`).
 
 ```shell
 claude mcp add --transport http ws-scrcpy http://localhost:8000/mcp

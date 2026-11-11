@@ -24,6 +24,8 @@ services:
     volumes:
       # adb RSA keys: devices don't ask to re-authorize after every rebuild
       - adb-keys:/root/.android
+      # macros recorded by the AI agents (MCP)
+      - macros:/root/.ws-scrcpy
       # - ./config.yaml:/config/config.yaml:ro
     # 32-bit ARM hosts with an old Docker/libseccomp (< 2.4.2): the default
     # seccomp profile blocks the 64-bit time syscalls, and node/apt hang or fail
@@ -33,3 +35,4 @@ services:
 
 volumes:
   adb-keys:
+  macros:

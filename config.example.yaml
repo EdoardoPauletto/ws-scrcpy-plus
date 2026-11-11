@@ -45,3 +45,4 @@ mcp:
   enabled: true
   token: change-me   # optional: clients must send "Authorization: Bearer change-me"
   shell: true        # optional, default: true; false removes the "shell" tool
+  macrosDir: /data/macros  # optional, default: ~/.ws-scrcpy/macros
