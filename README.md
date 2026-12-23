@@ -472,6 +472,7 @@ pathname of the server, CORS enabled):
 | --- | --- |
 | `GET /api/goog/devices/<device>` | `{udid, model, manufacturer}` of a connected device (`<device>`: serial or model as in the links); starts the device server if needed. 404 if not connected |
 | `GET /api/goog/devices/<device>/apps` | `[{name, packageName, system}]`: the launchable apps (cached 5 minutes, `?refresh` to reload) |
+| `GET /api/goog/devices/<device>/stats` | Load of the device, read-only: CPU, memory, storage, network, battery, temperatures ([`DeviceStats`](/src/common/DeviceStats.ts); `null` = not available). CPU and network are counters: compare two requests. 404 with the adb `state` (e.g. `unauthorized`) if not connected. No CORS |
 | `GET /<device>/<package>` | The app page opening that [shareable link](#shareable-stream-links) |
 
 ## MCP server (AI agents)

@@ -6,6 +6,7 @@ import { Device } from './Device';
 import { SERVER_JAR_PATH } from './ScrcpyServer';
 import { SERVER_PACKAGE, SERVER_VERSION } from '../../common/Constants';
 import { DeviceState } from '../../common/DeviceState';
+import { StatsReader } from './StatsReader';
 import { DeviceApp, deviceSlug, PACKAGE_NAME_RE, ResolvedDevice, sameSlug } from '../../common/AppLink';
 import GoogDeviceDescriptor from '../../types/GoogDeviceDescriptor';
 
@@ -31,6 +32,7 @@ export class AppLinks {
         });
         router.get('/api/goog/devices/:device', this.onResolveDevice);
         router.get('/api/goog/devices/:device/apps', this.onListApps);
+        router.get('/api/goog/devices/:device/stats', this.onStats);
         router.get('/:device/:packageName', (req, res, next) => {
             if (!PACKAGE_NAME_RE.test(req.params.packageName)) {
                 next();
@@ -101,6 +103,29 @@ export class AppLinks {
             res.json(await AppLinks.listApps(device, req.query.refresh !== undefined));
         } catch (error: any) {
             res.status(500).json({ error: error.message });
+        }
+    };
+
+    private static onStats = async (req: Request, res: Response): Promise<void> => {
+        // Unlike the app list, no page of another site needs it
+        res.removeHeader('Access-Control-Allow-Origin');
+        res.set('Cache-Control', 'no-store');
+        const { device: name } = req.params;
+        const descriptor = AppLinks.findDescriptor(name);
+        const device = descriptor && ControlCenter.getInstance().getDevice(descriptor.udid);
+        if (!descriptor || !device) {
+            // "unauthorized": somebody has to accept the debugging prompt on the device
+            const known = ControlCenter.getInstance()
+                .getDevices()
+                .find((item) => item.udid === name);
+            const state = known ? known.state : DeviceState.DISCONNECTED;
+            res.status(404).json({ error: `Device "${name}" is not connected`, state });
+            return;
+        }
+        try {
+            res.json(await StatsReader.read(device));
+        } catch (error: any) {
+            res.status(502).json({ error: error.message, state: descriptor.state });
         }
     };
 
