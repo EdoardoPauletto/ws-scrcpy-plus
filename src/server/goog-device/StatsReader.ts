@@ -9,19 +9,24 @@ const COMMAND = [
     'echo @mem; grep -E "^(MemTotal|MemAvailable):" /proc/meminfo',
     'echo @uptime; cat /proc/uptime',
     'echo @df; df -k /data | tail -n 1',
+    'echo @external; df -k /storage/*-* 2>/dev/null',
     'echo @net; grep -E "^ *(wlan|eth)[0-9]+:" /proc/net/dev',
     'echo @battery; dumpsys battery | grep -E "^ *(AC powered|USB powered|Wireless powered|level|status|temperature):"',
-    'echo @thermal; for z in /sys/class/thermal/thermal_zone*; do echo "$(cat $z/type) $(cat $z/temp)"; done',
+    // One process for all the sensors; where the shell user may not read them, the thermal service (Android 10+)
+    'echo @thermal; cd /sys/class/thermal; t=$(grep -H . thermal_zone*/type thermal_zone*/temp 2>/dev/null); echo "$t"',
+    'echo @hal; case "$t" in */temp:*) ;; *) dumpsys thermalservice | sed -n "/^Current temperatures/,/^Current cooling/p";; esac',
     'echo @end',
 ].join('; ');
 const TIMEOUT = 10000;
-// Several clients polling the same device share one reading
-const CACHE_TTL = 2000;
+// Several clients polling the same device share one reading, also when they ask every second
+const CACHE_TTL = 900;
 const CPU_SENSOR_RE = /cpu|mngs|apollo|big|little|cluster|soc/i;
 const BATTERY_CHARGING = '2';
+// android.os.Temperature.TYPE_CPU
+const HAL_CPU_RE = /^Temperature\{mValue=(-?[\d.]+), mType=0,/;
 
 type Sections = Record<string, string[]>;
-type Reading = { time: number; stats: Promise<DeviceStats> };
+type Reading = { time: number; pending: boolean; stats: Promise<DeviceStats> };
 
 /**
  * Load of a device (CPU, memory, storage, network, battery, temperature), for dashboards and monitoring.
@@ -31,17 +36,22 @@ export class StatsReader {
 
     public static read(device: Device): Promise<DeviceStats> {
         const cached = this.readings.get(device.udid);
-        if (cached && Date.now() - cached.time < CACHE_TTL) {
+        if (cached && (cached.pending || Date.now() - cached.time < CACHE_TTL)) {
             return cached.stats;
         }
-        const reading = { time: Date.now(), stats: this.readDevice(device) };
+        const reading: Reading = { time: Date.now(), pending: true, stats: this.readDevice(device) };
         this.readings.set(device.udid, reading);
-        reading.stats.catch(() => {
-            // A failure is not kept: the next request tries again
-            if (this.readings.get(device.udid) === reading) {
-                this.readings.delete(device.udid);
-            }
-        });
+        reading.stats.then(
+            () => {
+                reading.pending = false;
+            },
+            () => {
+                // A failure is not kept: the next request tries again
+                if (this.readings.get(device.udid) === reading) {
+                    this.readings.delete(device.udid);
+                }
+            },
+        );
         return reading.stats;
     }
 
@@ -77,9 +87,10 @@ export class StatsReader {
             cpu: { cores: this.int(get('cores')[0]), ...this.parseCpu(get('stat')[0]) },
             memory: this.parseMemory(get('mem')),
             storage: this.parseStorage(get('df')),
+            external: this.parseStorage(get('external').filter((line) => line.includes('/storage/'))),
             network: this.parseNetwork(get('net')),
             battery: this.parseBattery(get('battery')),
-            cpuTemperature: this.parseThermal(get('thermal')),
+            cpuTemperature: this.parseThermal(get('thermal')) ?? this.parseHal(get('hal')),
         };
     }
 
@@ -168,16 +179,33 @@ export class StatsReader {
         };
     }
 
-    // "<sensor> <value>", in degrees or thousandths of a degree
+    // "thermal_zone0/type:<sensor>" and "thermal_zone0/temp:<value>", in degrees or thousandths of a degree
     private static parseThermal(lines: string[]): number | null {
-        const temperatures = lines
-            .map((line) => line.match(/^(.*) (-?\d+)$/))
-            .filter((match) => !!match && CPU_SENSOR_RE.test(match[1]))
-            .map((match) => {
-                const value = parseInt((match as RegExpMatchArray)[2], 10);
-                return Math.abs(value) >= 1000 ? value / 1000 : value;
-            })
-            .filter((value) => value > 0 && value < 130);
-        return temperatures.length ? Math.max(...temperatures) : null;
+        const zones: Record<string, { type?: string; temp?: string }> = {};
+        lines.forEach((line) => {
+            const match = line.match(/^(thermal_zone\d+)\/(type|temp):(.*)$/);
+            if (match) {
+                const zone = (zones[match[1]] = zones[match[1]] || {});
+                zone[match[2] as 'type' | 'temp'] = match[3].trim();
+            }
+        });
+        return this.hottest(
+            Object.values(zones)
+                .filter(({ type }) => !!type && CPU_SENSOR_RE.test(type))
+                .map(({ temp }) => {
+                    const value = parseInt(temp || '', 10);
+                    return Math.abs(value) >= 1000 ? value / 1000 : value;
+                }),
+        );
+    }
+
+    // "Temperature{mValue=28.4, mType=0, mName=AP, mStatus=0}"
+    private static parseHal(lines: string[]): number | null {
+        return this.hottest(lines.map((line) => parseFloat((line.match(HAL_CPU_RE) || [])[1])));
+    }
+
+    private static hottest(temperatures: number[]): number | null {
+        const valid = temperatures.filter((value) => value > 0 && value < 130);
+        return valid.length ? Math.max(...valid) : null;
     }
 }
