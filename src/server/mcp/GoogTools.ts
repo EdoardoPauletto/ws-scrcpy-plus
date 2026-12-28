@@ -169,6 +169,26 @@ function shell(device: Device, command: string, timeout = COMMAND_TIMEOUT): Prom
     return withTimeout(device.runShellCommandAdbKit(command), timeout, 'adb shell');
 }
 
+// `input` succeeds also when Android drops the event, which is only written in the log. It happens when a program that
+// injects touches ended with a finger down
+async function injectTouch(device: Device, command: string): Promise<void> {
+    const output = await shell(
+        device,
+        // Milliseconds: a previous failure must not be taken for this one
+        `T=$(date "+%m-%d %H:%M:%S.%N"); ${command}; ` +
+            'logcat -d -T "${T%??????}" -s InputDispatcher:E 2>/dev/null | grep -m 1 "Inconsistent event.*Injection on 0"',
+    );
+    if (/Inconsistent event/.test(output)) {
+        throw Error(
+            'Android rejected the touch: a finger injected by another program is still down on the main display. ' +
+                'Try once more; if it happens again, touches work only from a virtual display until the device restarts.',
+        );
+    }
+    if (output) {
+        throw Error(output);
+    }
+}
+
 async function screenSize(device: Device): Promise<{ width: number; height: number }> {
     const cached = screenSizes.get(device.udid);
     if (cached && Date.now() - cached.time < SCREEN_SIZE_TTL) {
@@ -675,10 +695,7 @@ const tools: McpTool[] = [
                 await (await sessionFor(device, display)).tap(x, y, duration);
             } else {
                 const command = duration ? `input swipe ${x} ${y} ${x} ${y} ${duration}` : `input tap ${x} ${y}`;
-                const output = await shell(device, command);
-                if (output) {
-                    throw Error(output);
-                }
+                await injectTouch(device, command);
             }
             return `${duration ? 'Long-pressed' : 'Tapped'} (${x},${y})${note}`;
         },
@@ -742,10 +759,7 @@ const tools: McpTool[] = [
             if (display) {
                 await (await sessionFor(device, display)).swipe(x1, y1, x2, y2, duration);
             } else {
-                const output = await shell(device, `input swipe ${x1} ${y1} ${x2} ${y2} ${duration}`);
-                if (output) {
-                    throw Error(output);
-                }
+                await injectTouch(device, `input swipe ${x1} ${y1} ${x2} ${y2} ${duration}`);
             }
             return `Swiped (${x1},${y1}) -> (${x2},${y2}) in ${duration} ms`;
         },
