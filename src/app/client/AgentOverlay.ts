@@ -63,11 +63,16 @@ export class AgentOverlay {
         const button = (this.button = document.createElement('button'));
         button.className = 'agent-button';
         button.onclick = () => {
+            const command = this.stopped ? 'resume' : 'stop';
             button.disabled = true;
-            fetch(new URL(this.stopped ? 'resume' : 'stop', this.apiUrl).toString(), { method: 'POST' })
-                .then((response) => response.json())
-                .then((state: AgentState) => this.onState(state))
-                .catch((error: Error) => console.error('[AgentOverlay]', error.message))
+            this.request(command)
+                .then((state) => this.onState(state))
+                .catch((error: Error) => {
+                    // Never look as if it had worked: the agents are still in the previous state
+                    console.error('[AgentOverlay]', error.message);
+                    this.text.innerText = `Could not ${command} the agents: ${error.message}`;
+                    this.show(0);
+                })
                 .then(() => {
                     button.disabled = false;
                 });
@@ -76,6 +81,15 @@ export class AgentOverlay {
         banner.appendChild(text);
         banner.appendChild(button);
         document.body.appendChild(banner);
+    }
+
+    private static async request(command: 'stop' | 'resume'): Promise<AgentState> {
+        const response = await fetch(new URL(command, this.apiUrl).toString(), { method: 'POST' });
+        const body = await response.json().catch(() => undefined);
+        if (!response.ok || !body || typeof body.stopped !== 'boolean') {
+            throw Error((body && body.error) || `HTTP ${response.status}`);
+        }
+        return body;
     }
 
     private static describe(action: AgentAction): string {
