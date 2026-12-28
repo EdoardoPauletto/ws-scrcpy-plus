@@ -1,4 +1,4 @@
-From 2f07ac0447418482996a3b483f603b2400f83430 Mon Sep 17 00:00:00 2001
+From 61148c7483a4298976b99998ecce1ab599e6db17 Mon Sep 17 00:00:00 2001
 From: Edoardo Pauletto <104910976+EdoardoPauletto@users.noreply.github.com>
 Date: Wed, 14 Oct 2026 22:31:51 +0200
 Subject: [PATCH] Add a WebSocket server for ws-scrcpy
@@ -19,22 +19,28 @@ Upstream changes are kept minimal:
  - ControlChannel: may be subclassed
  - SurfaceEncoder: encoding settings can be changed without releasing
    the capture (keeps a new virtual display alive)
+ - OpenGLRunner: several runners at the same time (each one makes its own
+   context current), and an error does not kill the process
+ - Controller: cancel the gesture in progress on stop, otherwise Android
+   rejects the next injected touches
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  server/build.gradle                           |   3 +-
  .../java/com/genymobile/scrcpy/Server.java    |   7 +
  .../scrcpy/control/ControlChannel.java        |  10 +-
+ .../genymobile/scrcpy/control/Controller.java |  26 ++
  .../genymobile/scrcpy/device/Streamer.java    |  52 ++-
+ .../scrcpy/opengl/OpenGLRunner.java           |  36 +-
  .../scrcpy/video/SurfaceEncoder.java          |  85 +++-
  .../scrcpy/wrappers/ServiceManager.java       |   9 +
  .../com/genymobile/scrcpy/ws/WsAudio.java     | 108 +++++
  .../scrcpy/ws/WsControlChannel.java           |  72 +++
  .../com/genymobile/scrcpy/ws/WsFilePush.java  | 192 ++++++++
  .../com/genymobile/scrcpy/ws/WsServer.java    | 431 ++++++++++++++++++
- .../com/genymobile/scrcpy/ws/WsStream.java    | 325 +++++++++++++
+ .../com/genymobile/scrcpy/ws/WsStream.java    | 382 ++++++++++++++++
  .../genymobile/scrcpy/ws/WsVideoSettings.java | 288 ++++++++++++
- 12 files changed, 1565 insertions(+), 17 deletions(-)
+ 14 files changed, 1679 insertions(+), 22 deletions(-)
  create mode 100644 server/src/main/java/com/genymobile/scrcpy/ws/WsAudio.java
  create mode 100644 server/src/main/java/com/genymobile/scrcpy/ws/WsControlChannel.java
  create mode 100644 server/src/main/java/com/genymobile/scrcpy/ws/WsFilePush.java
@@ -43,7 +49,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 server/src/main/java/com/genymobile/scrcpy/ws/WsVideoSettings.java
 
 diff --git a/server/build.gradle b/server/build.gradle
-index 333f64d..dc115da 100644
+index 333f64d..7190a43 100644
 --- a/server/build.gradle
 +++ b/server/build.gradle
 @@ -8,7 +8,7 @@ android {
@@ -51,7 +57,7 @@ index 333f64d..dc115da 100644
          targetSdkVersion 36
          versionCode 50001
 -        versionName "5.0.1"
-+        versionName "5.0.1-ws3"
++        versionName "5.0.1-ws4"
          testInstrumentationRunner = "android.support.test.runner.AndroidJUnitRunner"
      }
      buildTypes {
@@ -116,6 +122,64 @@ index 2f12cdb..9a839aa 100644
      public ControlMessage recv() throws IOException {
          return reader.read();
      }
+diff --git a/server/src/main/java/com/genymobile/scrcpy/control/Controller.java b/server/src/main/java/com/genymobile/scrcpy/control/Controller.java
+index 55d6e11..167bcbe 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/control/Controller.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/Controller.java
+@@ -103,6 +103,8 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
+     private final Object displayDataAvailable = new Object(); // condition variable
+ 
+     private long lastTouchDown;
++    private int lastTouchDisplayId = Device.DISPLAY_ID_NONE;
++    private int lastTouchSource;
+     private final PointersState pointersState = new PointersState();
+     private final MotionEvent.PointerProperties[] pointerProperties = new MotionEvent.PointerProperties[PointersState.MAX_POINTERS];
+     private final MotionEvent.PointerCoords[] pointerCoords = new MotionEvent.PointerCoords[PointersState.MAX_POINTERS];
+@@ -283,6 +285,7 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
+                 Ln.e("Controller error", e);
+             } finally {
+                 Ln.d("Controller stopped");
++                cancelTouches();
+                 if (uhidManager != null) {
+                     uhidManager.closeAll();
+                 }
+@@ -509,6 +512,26 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
+         return Pair.create(point, targetDisplayId);
+     }
+ 
++    /**
++     * Cancel the gesture in progress, if any.
++     * <p>
++     * If the client disconnects without releasing its pointers, Android considers that they are still down, and rejects the touch events injected
++     * afterwards on the same display (by any process) as inconsistent.
++     */
++    private void cancelTouches() {
++        int pointerCount = pointersState.update(pointerProperties, pointerCoords);
++        if (pointerCount == 0 || lastTouchDisplayId == Device.DISPLAY_ID_NONE) {
++            return;
++        }
++        try {
++            MotionEvent event = MotionEvent.obtain(lastTouchDown, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, pointerCount,
++                    pointerProperties, pointerCoords, 0, 0, 1f, 1f, DEFAULT_DEVICE_ID, 0, lastTouchSource, 0);
++            Device.injectEvent(event, lastTouchDisplayId, Device.INJECT_MODE_ASYNC);
++        } catch (RuntimeException e) {
++            Ln.w("Could not cancel the gesture in progress", e);
++        }
++    }
++
+     private boolean injectTouch(int action, long pointerId, Position position, float pressure, int actionButton, int buttons) {
+         long now = SystemClock.uptimeMillis();
+ 
+@@ -545,6 +568,9 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
+             pointer.setUp(action == MotionEvent.ACTION_UP);
+         }
+ 
++        lastTouchDisplayId = targetDisplayId;
++        lastTouchSource = source;
++
+         int pointerCount = pointersState.update(pointerProperties, pointerCoords);
+         if (pointerCount == 1) {
+             if (action == MotionEvent.ACTION_DOWN) {
 diff --git a/server/src/main/java/com/genymobile/scrcpy/device/Streamer.java b/server/src/main/java/com/genymobile/scrcpy/device/Streamer.java
 index e793f67..0817292 100644
 --- a/server/src/main/java/com/genymobile/scrcpy/device/Streamer.java
@@ -251,6 +315,73 @@ index e793f67..0817292 100644
      }
  
      private static void fixOpusConfigPacket(ByteBuffer buffer) throws IOException {
+diff --git a/server/src/main/java/com/genymobile/scrcpy/opengl/OpenGLRunner.java b/server/src/main/java/com/genymobile/scrcpy/opengl/OpenGLRunner.java
+index 232f68d..cf43486 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/opengl/OpenGLRunner.java
++++ b/server/src/main/java/com/genymobile/scrcpy/opengl/OpenGLRunner.java
+@@ -1,6 +1,7 @@
+ package com.genymobile.scrcpy.opengl;
+ 
+ import com.genymobile.scrcpy.model.Size;
++import com.genymobile.scrcpy.util.Ln;
+ import com.genymobile.scrcpy.util.Threads;
+ 
+ import android.graphics.SurfaceTexture;
+@@ -173,11 +174,28 @@ public final class OpenGLRunner {
+                 return;
+             }
+ 
+-            render(outputSize);
++            try {
++                render(outputSize);
++            } catch (RuntimeException e) {
++                // The thread is shared by all the streams: losing a frame must not kill the process
++                Ln.e("Could not render frame", e);
++            }
+         }, handler);
+     }
+ 
++    /**
++     * All the runners share one thread, but each one has its own context: it must be made current before any OpenGL call.
++     */
++    private boolean makeCurrent() {
++        return EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext);
++    }
++
+     private void render(Size outputSize) {
++        if (!makeCurrent()) {
++            Ln.w("Could not make EGL context current, frame dropped");
++            return;
++        }
++
+         GLES20.glViewport(0, 0, outputSize.getWidth(), outputSize.getHeight());
+         GLUtils.checkGlError();
+ 
+@@ -204,12 +222,20 @@ public final class OpenGLRunner {
+             stopped = true;
+             surfaceTexture.setOnFrameAvailableListener(null, handler);
+ 
+-            filter.release();
++            try {
++                // Otherwise, the resources of another runner would be deleted
++                if (makeCurrent()) {
++                    filter.release();
+ 
+-            int[] textures = {textureId};
+-            GLES20.glDeleteTextures(1, textures, 0);
+-            GLUtils.checkGlError();
++                    int[] textures = {textureId};
++                    GLES20.glDeleteTextures(1, textures, 0);
++                    GLUtils.checkGlError();
++                }
++            } catch (RuntimeException e) {
++                Ln.e("Could not release OpenGL resources", e);
++            }
+ 
++            EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+             EGL14.eglDestroySurface(eglDisplay, eglSurface);
+             EGL14.eglDestroyContext(eglDisplay, eglContext);
+             EGL14.eglTerminate(eglDisplay);
 diff --git a/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java b/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java
 index 539681b..e5ab88d 100644
 --- a/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java
@@ -809,7 +940,7 @@ index 0000000..4cd0516
 +}
 diff --git a/server/src/main/java/com/genymobile/scrcpy/ws/WsServer.java b/server/src/main/java/com/genymobile/scrcpy/ws/WsServer.java
 new file mode 100644
-index 0000000..faf34d3
+index 0000000..d3f16a1
 --- /dev/null
 +++ b/server/src/main/java/com/genymobile/scrcpy/ws/WsServer.java
 @@ -0,0 +1,431 @@
@@ -1025,7 +1156,7 @@ index 0000000..faf34d3
 +        if (stream != null) {
 +            byte[] bytes = new byte[message.remaining()];
 +            message.get(bytes);
-+            stream.pushControlMessage(bytes);
++            stream.pushControlMessage(webSocket, bytes);
 +        }
 +    }
 +
@@ -1246,10 +1377,10 @@ index 0000000..faf34d3
 +}
 diff --git a/server/src/main/java/com/genymobile/scrcpy/ws/WsStream.java b/server/src/main/java/com/genymobile/scrcpy/ws/WsStream.java
 new file mode 100644
-index 0000000..70be0b4
+index 0000000..927ba5f
 --- /dev/null
 +++ b/server/src/main/java/com/genymobile/scrcpy/ws/WsStream.java
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,382 @@
 +package com.genymobile.scrcpy.ws;
 +
 +import com.genymobile.scrcpy.BuildConfig;
@@ -1271,14 +1402,18 @@ index 0000000..70be0b4
 +import com.genymobile.scrcpy.video.VirtualDisplayListener;
 +import com.genymobile.scrcpy.wrappers.ServiceManager;
 +
++import android.view.MotionEvent;
++
 +import org.java_websocket.WebSocket;
 +
 +import java.nio.ByteBuffer;
 +import java.nio.charset.StandardCharsets;
 +import java.util.ArrayList;
++import java.util.HashMap;
 +import java.util.HashSet;
 +import java.util.List;
 +import java.util.Locale;
++import java.util.Map;
 +import java.util.Set;
 +
 +/**
@@ -1291,8 +1426,18 @@ index 0000000..70be0b4
 +
 +    private static final int SCREEN_INFO_LENGTH = 6 * 4 + 1;
 +
++    // Layout of the "inject touch event" control message
++    private static final int TOUCH_MESSAGE_LENGTH = 32;
++    private static final int TOUCH_ACTION_OFFSET = 1;
++    private static final int TOUCH_POINTER_ID_OFFSET = 2;
++    private static final int TOUCH_PRESSURE_OFFSET = 22;
++    private static final int TOUCH_ACTION_BUTTON_OFFSET = 24;
++    private static final int TOUCH_BUTTONS_OFFSET = 28;
++
 +    private final WsServer server;
 +    private final Set<WebSocket> sockets = new HashSet<>();
++    // The last touch message of each pointer currently down, by client
++    private final Map<WebSocket, Map<Long, byte[]>> pressedPointers = new HashMap<>();
 +    private final WsControlChannel controlChannel;
 +    private final Controller controller;
 +    private final SurfaceCapture capture;
@@ -1433,7 +1578,49 @@ index 0000000..70be0b4
 +     */
 +    public synchronized boolean leave(WebSocket webSocket) {
 +        sockets.remove(webSocket);
++        Map<Long, byte[]> pressed = pressedPointers.remove(webSocket);
++        // Without any client left, the stream is released: the controller cancels the gesture
++        if (pressed != null && !sockets.isEmpty()) {
++            for (byte[] message : pressed.values()) {
++                controlChannel.push(createTouchUp(message));
++            }
++        }
 +        return sockets.isEmpty();
++    }
++
++    private static byte[] createTouchUp(byte[] lastMessage) {
++        ByteBuffer up = ByteBuffer.wrap(lastMessage.clone());
++        up.put(TOUCH_ACTION_OFFSET, (byte) MotionEvent.ACTION_UP);
++        up.putShort(TOUCH_PRESSURE_OFFSET, (short) 0);
++        // The buttons which were pressed are now released
++        up.putInt(TOUCH_ACTION_BUTTON_OFFSET, up.getInt(TOUCH_BUTTONS_OFFSET));
++        up.putInt(TOUCH_BUTTONS_OFFSET, 0);
++        return up.array();
++    }
++
++    private synchronized void trackPointer(WebSocket webSocket, byte[] message) {
++        if (message.length != TOUCH_MESSAGE_LENGTH || message[0] != ControlMessage.TYPE_INJECT_TOUCH_EVENT || !sockets.contains(webSocket)) {
++            return;
++        }
++        long pointerId = ByteBuffer.wrap(message).getLong(TOUCH_POINTER_ID_OFFSET);
++        Map<Long, byte[]> pressed = pressedPointers.get(webSocket);
++        int action = message[TOUCH_ACTION_OFFSET];
++        if (action == MotionEvent.ACTION_DOWN) {
++            if (pressed == null) {
++                pressed = new HashMap<>();
++                pressedPointers.put(webSocket, pressed);
++            }
++            pressed.put(pointerId, message);
++        } else if (pressed != null && action == MotionEvent.ACTION_MOVE) {
++            if (pressed.containsKey(pointerId)) {
++                pressed.put(pointerId, message);
++            }
++        } else if (pressed != null && action == MotionEvent.ACTION_UP) {
++            // With several mouse buttons, the pointer is up when the last one is released
++            if (ByteBuffer.wrap(message).getInt(TOUCH_BUTTONS_OFFSET) == 0) {
++                pressed.remove(pointerId);
++            }
++        }
 +    }
 +
 +    public synchronized List<WebSocket> getSockets() {
@@ -1567,11 +1754,12 @@ index 0000000..70be0b4
 +        }
 +    }
 +
-+    public void pushControlMessage(byte[] message) {
++    public void pushControlMessage(WebSocket webSocket, byte[] message) {
 +        if (message.length > 0 && message[0] == ControlMessage.TYPE_RESIZE_DISPLAY && !flexDisplay) {
 +            // Only a flex display can be resized (the controller would fail)
 +            return;
 +        }
++        trackPointer(webSocket, message);
 +        controlChannel.push(message);
 +    }
 +}
