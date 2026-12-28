@@ -543,6 +543,11 @@ catches; once it does, it stays stable. An empty player does not necessarily
 mean it is broken.
 * iOS control: `xcodebuild failed with code 65` is a WebDriverAgent signing /
 launch issue, not a build error — see [Remote control](#remote-control).
+* The text typed by the AI agents (MCP tool `type_text`, also inside macros) is
+not masked, **passwords included**: it is written in clear to the server log and
+the macro files, and its first 40 characters are shown in the web interface and
+returned by `api/agent/state` and `api/agent/events`, which do not ask for the
+MCP token. Do not let an agent type secrets: type them yourself.
 
 ## Security warning
 Be advised and keep in mind:
