@@ -155,9 +155,10 @@ export class Config {
     // The environment variables win over the configuration file
     public get mcp(): Required<McpConfiguration> {
         const { enabled, token, shell, macrosDir } = this.fullConfig.mcp || {};
-        const envEnabled = process.env[EnvName.WS_SCRCPY_MCP];
+        // Empty is like not set: docker-compose.yml always passes the variable
+        const envEnabled = (process.env[EnvName.WS_SCRCPY_MCP] || '').trim();
         return {
-            enabled: envEnabled !== undefined ? /^(1|true|yes|on)$/i.test(envEnabled.trim()) : enabled === true,
+            enabled: envEnabled ? /^(1|true|yes|on)$/i.test(envEnabled) : enabled === true,
             token: process.env[EnvName.WS_SCRCPY_MCP_TOKEN] || token || '',
             shell: shell !== false,
             macrosDir:
