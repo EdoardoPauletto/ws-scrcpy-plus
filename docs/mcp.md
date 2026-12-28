@@ -166,8 +166,9 @@ Good to know:
   and only sees the main display.
 * Screens flagged as secure (banking apps, DRM video) come out black.
 * A lock screen with PIN, pattern or biometrics has to be unlocked by a person.
-* Screenshots of virtual displays need an encoder producing the H.264 baseline
-  profile (the Android default).
+* Screenshots of virtual displays need the H.264 baseline profile: where the
+  encoder defaults to another one, the first screenshot switches the stream to it
+  (also for the people watching).
 
 ## Security
 

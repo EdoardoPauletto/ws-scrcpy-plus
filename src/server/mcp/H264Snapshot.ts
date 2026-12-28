@@ -21,6 +21,8 @@ const READY_TIMEOUT = 10000;
  */
 export class H264Snapshot {
     private static decoder?: Promise<BroadwayDecoder>;
+    // The codec configuration that `decoder` was created for
+    private static config?: Buffer;
 
     // The vendored build only loads its WebAssembly binary in a browser or a worker: give it a fake worker scope
     private static createDecoder(): Promise<BroadwayDecoder> {
@@ -62,10 +64,16 @@ export class H264Snapshot {
      * @param packets the codec configuration (SPS, PPS), a key frame and the frames after it
      */
     public static async decodeLast(packets: Buffer[]): Promise<RgbImage> {
-        if (!this.decoder) {
-            this.decoder = this.createDecoder();
-            this.decoder.catch(() => {
-                this.decoder = undefined;
+        const config = packets[0];
+        if (!this.decoder || !this.config?.equals(config)) {
+            // The buffers of a decoder keep the size of its first picture: another stream needs another decoder
+            const created = this.createDecoder();
+            this.decoder = created;
+            this.config = config;
+            created.catch(() => {
+                if (this.decoder === created) {
+                    this.decoder = undefined;
+                }
             });
         }
         const decoder = await this.decoder;

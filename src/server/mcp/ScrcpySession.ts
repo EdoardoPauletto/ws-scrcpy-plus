@@ -27,6 +27,12 @@ const POINTER_ID = 0x4d4350;
 const FLAG_KEEP_ACTIVE = 1;
 const NAL_TYPE_IDR = 5;
 const NAL_TYPE_SPS = 7;
+// The only H.264 profile that H264Snapshot decodes
+const PROFILE_IDC_BASELINE = 66;
+// MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline
+const BASELINE_CODEC_OPTION = 'profile:int=1';
+// Offset of the codec options in the settings of a stream
+const CODEC_OPTIONS_OFFSET = 27;
 
 const CONNECT_TIMEOUT = 10000;
 const JOIN_TIMEOUT = 20000;
@@ -88,11 +94,21 @@ function readString(buffer: Buffer, offset: number): { value: string; next: numb
 
 // See WsVideoSettings.java: only the app started on a new virtual display is needed here
 function parseStartApp(settings: Buffer): string | undefined {
-    let offset = 27;
+    let offset = CODEC_OPTIONS_OFFSET;
     offset = readString(settings, offset).next; // codec options
     offset = readString(settings, offset).next; // encoder name
     offset += 6 + 1; // new display, flags
     return readString(settings, offset).value || undefined;
+}
+
+// The same settings, with the baseline profile
+function withBaselineProfile(settings: Buffer): Buffer {
+    const { value, next } = readString(settings, CODEC_OPTIONS_OFFSET);
+    const others = value.split(',').filter((option) => option && option !== '-' && !/^profile\b/.test(option));
+    const options = Buffer.from([...others, BASELINE_CODEC_OPTION].join(','), 'utf8');
+    const length = Buffer.alloc(4);
+    length.writeInt32BE(options.length, 0);
+    return Buffer.concat([settings.slice(0, CODEC_OPTIONS_OFFSET), length, options, settings.slice(next)]);
 }
 
 function buildSettings(displayId: number, options: OpenOptions): Buffer {
@@ -157,13 +173,24 @@ function parseInitialInfo(data: Buffer): InitialInfo {
     };
 }
 
-function firstNalType(packet: Buffer): number {
+// Position of the header of the first NAL unit
+function firstNal(packet: Buffer): number {
     for (let i = 0; i + 3 < packet.length && i < 8; i++) {
         if (packet[i] === 0 && packet[i + 1] === 0 && packet[i + 2] === 1) {
-            return packet[i + 3] & 0x1f;
+            return i + 3;
         }
     }
     return -1;
+}
+
+function firstNalType(packet: Buffer): number {
+    const position = firstNal(packet);
+    return position === -1 ? -1 : packet[position] & 0x1f;
+}
+
+// profile_idc follows the header of the SPS
+function profileOf(config: Buffer): number {
+    return config[firstNal(config) + 1];
 }
 
 /**
@@ -477,8 +504,42 @@ export class ScrcpySession {
         await sleep(100 + text.length * 5);
     }
 
+    // Some encoders (Qualcomm) produce the high profile unless told otherwise. The stream may be shared: the browsers
+    // follow the new settings, and all their players support the baseline profile
+    private async requireBaseline(): Promise<void> {
+        if (!this.config || profileOf(this.config) === PROFILE_IDC_BASELINE) {
+            return;
+        }
+        const { settings, displayId } = this.display;
+        if (settings) {
+            this.send(Buffer.concat([Buffer.from([TYPE_CHANGE_STREAM_PARAMETERS]), withBaselineProfile(settings)]));
+            const deadline = Date.now() + FRAME_TIMEOUT;
+            while (Date.now() < deadline && !this.closed) {
+                await sleep(50);
+                if (profileOf(this.config) === PROFILE_IDC_BASELINE && this.frames.length) {
+                    return;
+                }
+            }
+        }
+        throw Error(
+            `The video encoder of the device does not produce the H.264 baseline profile (profile ${profileOf(
+                this.config,
+            )}): no screenshot of display ${displayId}`,
+        );
+    }
+
     public async screenshot(): Promise<RgbImage> {
         this.touchIdle();
+        await this.waitForFrames();
+        await this.requireBaseline();
+        const started = Date.now();
+        while (Date.now() - this.lastFrameTime < SETTLE_QUIET && Date.now() - started < SETTLE_MAX) {
+            await sleep(50);
+        }
+        return H264Snapshot.decodeLast([this.config as Buffer, ...this.frames]);
+    }
+
+    private async waitForFrames(): Promise<void> {
         const started = Date.now();
         while (!this.config || !this.frames.length) {
             if (this.closed || Date.now() - started > FRAME_TIMEOUT) {
@@ -490,9 +551,5 @@ export class ScrcpySession {
             }
             await sleep(100);
         }
-        while (Date.now() - this.lastFrameTime < SETTLE_QUIET && Date.now() - started < SETTLE_MAX) {
-            await sleep(50);
-        }
-        return H264Snapshot.decodeLast([this.config, ...this.frames]);
     }
 }
