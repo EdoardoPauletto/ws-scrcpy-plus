@@ -28,6 +28,12 @@ What this fork adds:
 * **Up-to-date device server** - official scrcpy **v5.0.1** with a WebSocket
   patch (the original used a scrcpy 1.19 fork): audio forwarding, keep screen
   on, virtual displays.
+* **MCP server for AI agents** (opt-in) - an agent such as Claude can see and
+  drive the devices, also on a virtual display of its own, while you watch it in
+  the web interface and can stop it; a task done once can be replayed as a
+  macro. See [MCP server](#mcp-server-ai-agents).
+* **Device statistics** - CPU, memory, storage, network, battery and
+  temperatures over a read-only [HTTP API](#http-api), for dashboards.
 * **Material 3 interface** - device cards, "Configure stream" side sheet with a
   tooltip for every option, stream menu, light and dark theme, empty states that
   explain what to do.
@@ -75,7 +81,8 @@ with the stream menu:
 | Interface | Original tables and buttons | Material 3 cards, side sheet with tooltips, stream menu, light/dark theme, empty states for the device list and DevTools |
 | Disconnect | Left an empty page | Goes back to the device list |
 | Deployment | Node.js on the host | Also a Docker/Podman image with `adb` |
-| HTTP API | - | App list and device lookup (see [HTTP API](#http-api)) |
+| HTTP API | - | App list, device lookup and device statistics (see [HTTP API](#http-api)) |
+| AI agents | - | Optional [MCP server](#mcp-server-ai-agents) with virtual displays, live view with a Stop button, macros |
 
 iOS support is the same as upstream (not included in the default build, nor in
 the container image).
@@ -196,6 +203,9 @@ devices with a fixed address and port)
 * `ADB_RECONNECT_INTERVAL` - seconds between those reconnection checks (default
 `30`, `0` connects only once at startup)
 * `WS_SCRCPY_PORT` - host port to publish (default `8000`)
+* `WS_SCRCPY_MCP` - `1` enables the [MCP server](#mcp-server-ai-agents) for AI
+agents; `WS_SCRCPY_MCP_TOKEN` - optional bearer token its clients must send. The
+recorded macros are kept in the `macros` volume
 * to use a [run configuration](#run-configuration), uncomment the
 `WS_SCRCPY_CONFIG` lines in `docker-compose.yml`
 * [build configuration](#custom-build) overrides are applied at image build
@@ -474,6 +484,10 @@ pathname of the server, CORS enabled):
 | `GET /api/goog/devices/<device>/apps` | `[{name, packageName, system}]`: the launchable apps (cached 5 minutes, `?refresh` to reload) |
 | `GET /api/goog/devices/<device>/stats` | Load of the device, read-only: CPU, memory, storage, SD card, network, battery, temperatures ([`DeviceStats`](/src/common/DeviceStats.ts); `null` = not available). CPU and network are counters: compare two requests. 404 with the adb `state` (e.g. `unauthorized`) if not connected. No CORS |
 | `GET /<device>/<package>` | The app page opening that [shareable link](#shareable-stream-links) |
+
+With the MCP server enabled there are also the endpoints to
+[watch and stop the agents](/docs/mcp.md#watching-and-stopping-the-agents) and to
+[run the macros](/docs/mcp.md#macros).
 
 ## MCP server (AI agents)
 
