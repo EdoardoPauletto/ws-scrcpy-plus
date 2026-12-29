@@ -138,7 +138,7 @@ device of your network).
 Each [release](https://github.com/EdoardoPauletto/ws-scrcpy-plus/releases)
 publishes a multi-architecture image (`linux/amd64`, `linux/arm64`,
 `linux/arm/v7`) to the GitHub Container Registry, tagged with the version
-(`0.9.0`, `0.9`) and `latest`:
+(`0.10.0`, `0.10`) and `latest`:
 
 ```shell
 docker run -d --name ws-scrcpy -p 8000:8000 -v adb-keys:/root/.android \
